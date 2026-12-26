@@ -16,7 +16,8 @@
  *   或请求头 X-Target-Base / X-Target-Key（本机透传）
  * KV 前缀：device: / task: / context:
  */
-import webpush from 'web-push';
+// 不能用 npm web-push：依赖 Node crypto.createECDH，CF Worker 会报 unenv 未实现
+import { buildPushPayload } from '@block65/webcrypto-web-push';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -113,13 +114,15 @@ function normalizeDataItem(raw, fallbackType) {
   return item;
 }
 
-function configureVapid(env) {
-  const pub = (env.VAPID_PUBLIC_KEY || '').trim();
-  const priv = (env.VAPID_PRIVATE_KEY || '').trim();
-  const subject = (env.VAPID_SUBJECT || 'mailto:admin@example.com').trim();
-  if (!pub || !priv) throw new Error('missing_vapid_keys');
-  webpush.setVapidDetails(subject, pub, priv);
-  return { pub, priv, subject };
+function getVapid(env) {
+  const publicKey = (env.VAPID_PUBLIC_KEY || '').trim();
+  const privateKey = (env.VAPID_PRIVATE_KEY || '').trim();
+  let subject = (env.VAPID_SUBJECT || 'mailto:admin@example.com').trim();
+  if (subject && !/^mailto:/i.test(subject) && !/^https?:/i.test(subject)) {
+    subject = `mailto:${subject}`;
+  }
+  if (!publicKey || !privateKey) throw new Error('missing_vapid_keys');
+  return { subject, publicKey, privateKey };
 }
 
 async function listDeviceKeys(env) {
@@ -348,14 +351,15 @@ async function sendPushToTargets(env, { title, body, tag, deviceId, data }) {
 
   if (!targets.length) return { ok: false, error: 'no_devices', status: 404 };
 
+  let vapid;
   try {
-    configureVapid(env);
+    vapid = getVapid(env);
   } catch (error) {
     return { ok: false, error: error.message || 'vapid_error', status: 503 };
   }
 
   const extra = data && typeof data === 'object' ? data : {};
-  const payload = JSON.stringify({
+  const payloadText = JSON.stringify({
     title: pushTitle,
     body: message,
     tag: pushTag,
@@ -369,11 +373,32 @@ async function sendPushToTargets(env, { title, body, tag, deviceId, data }) {
   const results = [];
   for (const device of targets) {
     try {
-      await webpush.sendNotification(device.subscription, payload, {
-        TTL: 60 * 60 * 12,
-        urgency: 'high'
-      });
-      results.push({ deviceId: device.deviceId, ok: true });
+      const subscription = device.subscription;
+      if (!subscription?.endpoint || !subscription?.keys) {
+        throw new Error('invalid_subscription');
+      }
+      const requestInit = await buildPushPayload(
+        {
+          data: payloadText,
+          options: {
+            ttl: 60 * 60 * 12,
+            urgency: 'high'
+          }
+        },
+        subscription,
+        vapid
+      );
+      const pushRes = await fetch(subscription.endpoint, requestInit);
+      if (!pushRes.ok) {
+        const errText = await pushRes.text().catch(() => '');
+        if (pushRes.status === 404 || pushRes.status === 410) {
+          await env.DEVICES.delete(deviceKey(device.deviceId));
+        }
+        throw Object.assign(new Error(errText || `push_http_${pushRes.status}`), {
+          statusCode: pushRes.status
+        });
+      }
+      results.push({ deviceId: device.deviceId, ok: true, statusCode: pushRes.status });
     } catch (error) {
       const statusCode = error.statusCode || error.status || 0;
       if (statusCode === 404 || statusCode === 410) {
