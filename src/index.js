@@ -5,6 +5,7 @@
  *   GET  /health
  *   GET  /vapid-public-key
  *   POST /register
+ *   POST /presence   — 本机报活（PWA 在跑时定期打卡）
  *   POST /push
  *   DELETE /device/:id
  *   GET  /data | POST /data | POST /data/delete
@@ -327,14 +328,22 @@ async function handleRegister(request, env) {
     return badRequest('subscription_required');
   }
 
+  let prev = null;
+  try {
+    const rawPrev = await env.DEVICES.get(deviceKey(deviceId));
+    if (rawPrev) prev = JSON.parse(rawPrev);
+  } catch (_) {}
+
+  const now = Date.now();
   const record = {
     deviceId,
     deviceName: deviceName || 'unnamed',
     subscription,
     pushEndpoint: subscription.endpoint,
     pushSubId: await shortHash(subscription.endpoint),
-    boundAt: Date.now(),
-    updatedAt: Date.now()
+    boundAt: Number(prev?.boundAt) || now,
+    lastSeenAt: now,
+    updatedAt: now
   };
 
   await env.DEVICES.put(deviceKey(deviceId), JSON.stringify(record));
@@ -342,8 +351,65 @@ async function handleRegister(request, env) {
     ok: true,
     deviceId,
     pushSubId: record.pushSubId,
-    boundAt: record.boundAt
+    boundAt: record.boundAt,
+    lastSeenAt: record.lastSeenAt
   });
+}
+
+async function handlePresence(request, env) {
+  const auth = assertAuth(request, env);
+  if (!auth.ok) return unauthorized();
+
+  let body;
+  try {
+    body = await request.json();
+  } catch (_) {
+    return badRequest('invalid_json');
+  }
+
+  const deviceId = String(body.deviceId || '').trim();
+  if (!deviceId) return badRequest('deviceId_required');
+
+  const raw = await env.DEVICES.get(deviceKey(deviceId));
+  if (!raw) return json({ ok: false, error: 'device_not_found' }, 404);
+
+  let record;
+  try {
+    record = JSON.parse(raw);
+  } catch (_) {
+    return badRequest('device_corrupt');
+  }
+
+  const now = Date.now();
+  record.lastSeenAt = now;
+  record.updatedAt = now;
+  if (body.deviceName) record.deviceName = String(body.deviceName).trim().slice(0, 64);
+  await env.DEVICES.put(deviceKey(deviceId), JSON.stringify(record));
+  return json({ ok: true, deviceId, lastSeenAt: now });
+}
+
+function awayMinutesFromEnv(env) {
+  const n = Number(env.CLOUD_NOTIFY_AWAY_MINUTES);
+  if (Number.isFinite(n) && n >= 5 && n <= 24 * 60) return Math.floor(n);
+  return 30;
+}
+
+/** 本机还在报活 → 视为人在 PWA；超时未报活才允许云端主动 */
+async function isDeviceAway(env, deviceId, now = Date.now()) {
+  const id = String(deviceId || '').trim();
+  if (!id) return true; // 无设备绑定时不拦
+  const raw = await env.DEVICES.get(deviceKey(id));
+  if (!raw) return true;
+  let record;
+  try {
+    record = JSON.parse(raw);
+  } catch (_) {
+    return true;
+  }
+  const lastSeen = Number(record.lastSeenAt) || 0;
+  if (!lastSeen) return true; // 从未报活：保持可推（兼容旧设备）
+  const awayMs = awayMinutesFromEnv(env) * 60 * 1000;
+  return now - lastSeen >= awayMs;
 }
 
 async function sendPushToTargets(env, { title, body, tag, deviceId, data }) {
@@ -722,9 +788,18 @@ async function runScheduledProactive(env) {
   const tasks = await loadTasks(env);
   const now = Date.now();
   const ran = [];
+  const skippedPresent = [];
+  const awayMin = awayMinutesFromEnv(env);
 
   for (const task of tasks) {
     if (!shouldRunTask(task, now)) continue;
+
+    // 人还在 PWA（近期有报活）→ 跳过，等离开后再按冷却推
+    const away = await isDeviceAway(env, task.deviceId, now);
+    if (!away) {
+      skippedPresent.push(task.id);
+      continue;
+    }
 
     let title = `${task.chatName || '主动消息'}`;
     let body = '点开 App 查看';
@@ -759,7 +834,14 @@ async function runScheduledProactive(env) {
     });
   }
 
-  return { ok: true, ran, count: ran.length, at: now };
+  return {
+    ok: true,
+    ran,
+    count: ran.length,
+    skippedPresent,
+    awayMinutes: awayMin,
+    at: now
+  };
 }
 
 export default {
@@ -780,6 +862,9 @@ export default {
       }
       if (request.method === 'POST' && path === '/register') {
         return handleRegister(request, env);
+      }
+      if (request.method === 'POST' && path === '/presence') {
+        return handlePresence(request, env);
       }
       if (request.method === 'POST' && path === '/push') {
         return handlePush(request, env);
