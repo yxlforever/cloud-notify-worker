@@ -1,0 +1,681 @@
+/**
+ * Cloud Notify Worker — 设备绑定 + Web Push + 任务/上下文 + /proxy 中转
+ *
+ * 路由：
+ *   GET  /health
+ *   GET  /vapid-public-key
+ *   POST /register
+ *   POST /push
+ *   DELETE /device/:id
+ *   GET  /data | POST /data | POST /data/delete
+ *   POST /proxy/v1/chat/completions   OpenAI 兼容中转（鉴权用 CLOUD_NOTIFY_TOKEN）
+ *
+ * Header: Authorization: Bearer <CLOUD_NOTIFY_TOKEN>
+ * 可选上游：
+ *   secret PROXY_UPSTREAM_URL / PROXY_API_KEY / PROXY_MODEL
+ *   或请求头 X-Target-Base / X-Target-Key（本机透传）
+ * KV 前缀：device: / task: / context:
+ */
+import webpush from 'web-push';
+
+const corsHeaders = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
+  'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-Target-Base, X-Target-Key',
+  'Access-Control-Max-Age': '86400'
+};
+
+function json(data, status = 200, extra = {}) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      ...corsHeaders,
+      ...extra
+    }
+  });
+}
+
+function unauthorized() {
+  return json({ ok: false, error: 'unauthorized' }, 401);
+}
+
+function badRequest(message) {
+  return json({ ok: false, error: message }, 400);
+}
+
+function getToken(request) {
+  const header = request.headers.get('Authorization') || '';
+  const m = header.match(/^Bearer\s+(.+)$/i);
+  if (m) return m[1].trim();
+  const url = new URL(request.url);
+  return (url.searchParams.get('token') || '').trim();
+}
+
+function assertAuth(request, env) {
+  const expected = (env.CLOUD_NOTIFY_TOKEN || '').trim();
+  if (!expected) return { ok: false, error: 'server_missing_token' };
+  const got = getToken(request);
+  if (!got || got !== expected) return { ok: false, error: 'unauthorized' };
+  return { ok: true };
+}
+
+const DATA_TYPES = new Set(['task', 'context']);
+
+function deviceKey(deviceId) {
+  return `device:${deviceId}`;
+}
+
+function dataKey(type, id) {
+  return `${type}:${id}`;
+}
+
+function parseDataKey(key) {
+  const i = String(key || '').indexOf(':');
+  if (i <= 0) return null;
+  const type = key.slice(0, i);
+  const id = key.slice(i + 1);
+  if (!DATA_TYPES.has(type) || !id) return null;
+  return { type, id };
+}
+
+function normalizeDataItem(raw, fallbackType) {
+  if (!raw || typeof raw !== 'object') return null;
+  const type = DATA_TYPES.has(raw.type) ? raw.type : fallbackType;
+  if (!DATA_TYPES.has(type)) return null;
+  const id = String(raw.id || '').trim();
+  if (!id) return null;
+  const now = Date.now();
+  const item = {
+    id,
+    type,
+    title: String(raw.title || (type === 'task' ? '主动任务' : '上下文包')).slice(0, 120),
+    chatId: raw.chatId != null ? String(raw.chatId).slice(0, 128) : '',
+    chatName: String(raw.chatName || '').slice(0, 64),
+    deviceId: raw.deviceId != null ? String(raw.deviceId).slice(0, 128) : '',
+    mode: String(raw.mode || '').slice(0, 32),
+    schedule: String(raw.schedule || '').slice(0, 64),
+    enabled: raw.enabled !== false,
+    summary: String(raw.summary || '').slice(0, 500),
+    size: Number.isFinite(Number(raw.size)) ? Number(raw.size) : 0,
+    createdAt: Number(raw.createdAt) || now,
+    updatedAt: now,
+    lastRunAt: Number(raw.lastRunAt) || 0
+  };
+  if (raw.payload != null) {
+    try {
+      const encoded = JSON.stringify(raw.payload);
+      if (encoded.length <= 8000) item.payload = raw.payload;
+      else item.summary = item.summary || encoded.slice(0, 500);
+      item.size = item.size || encoded.length;
+    } catch (_) {}
+  }
+  return item;
+}
+
+function configureVapid(env) {
+  const pub = (env.VAPID_PUBLIC_KEY || '').trim();
+  const priv = (env.VAPID_PRIVATE_KEY || '').trim();
+  const subject = (env.VAPID_SUBJECT || 'mailto:admin@example.com').trim();
+  if (!pub || !priv) throw new Error('missing_vapid_keys');
+  webpush.setVapidDetails(subject, pub, priv);
+  return { pub, priv, subject };
+}
+
+async function listDeviceKeys(env) {
+  const listed = await env.DEVICES.list({ prefix: 'device:' });
+  return listed.keys.map((k) => k.name);
+}
+
+async function countPrefix(env, prefix) {
+  try {
+    return (await env.DEVICES.list({ prefix })).keys.length;
+  } catch (_) {
+    return 0;
+  }
+}
+
+async function shortHash(text) {
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(buf))
+    .slice(0, 8)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+function stripTrailingSlash(url) {
+  return String(url || '').trim().replace(/\/+$/, '');
+}
+
+function resolveUpstream(request, env) {
+  const fromSecretBase = stripTrailingSlash(env.PROXY_UPSTREAM_URL || '');
+  const fromHeaderBase = stripTrailingSlash(request.headers.get('X-Target-Base') || '');
+  const base = fromSecretBase || fromHeaderBase;
+  const fromSecretKey = String(env.PROXY_API_KEY || '').trim();
+  const fromHeaderKey = String(request.headers.get('X-Target-Key') || '').trim();
+  const key = fromSecretKey || fromHeaderKey;
+  return {
+    base,
+    key,
+    source: {
+      base: fromSecretBase ? 'secret' : (fromHeaderBase ? 'header' : 'none'),
+      key: fromSecretKey ? 'secret' : (fromHeaderKey ? 'header' : 'none')
+    }
+  };
+}
+
+async function handleHealth(request, env) {
+  const auth = assertAuth(request, env);
+  if (!auth.ok) return unauthorized();
+  const [deviceCount, taskCount, contextCount] = await Promise.all([
+    countPrefix(env, 'device:'),
+    countPrefix(env, 'task:'),
+    countPrefix(env, 'context:')
+  ]);
+  return json({
+    ok: true,
+    service: 'cloud-notify-worker',
+    version: 3,
+    deviceCount,
+    taskCount,
+    contextCount,
+    vapidReady: !!(env.VAPID_PUBLIC_KEY && env.VAPID_PRIVATE_KEY),
+    proxyReady: !!(env.PROXY_UPSTREAM_URL && env.PROXY_API_KEY),
+    time: Date.now()
+  });
+}
+
+async function handleListData(request, env) {
+  const auth = assertAuth(request, env);
+  if (!auth.ok) return unauthorized();
+
+  const url = new URL(request.url);
+  const typeFilter = String(url.searchParams.get('type') || '').trim();
+  const prefixes = DATA_TYPES.has(typeFilter) ? [typeFilter] : ['task', 'context'];
+  const items = [];
+
+  for (const type of prefixes) {
+    const listed = await env.DEVICES.list({ prefix: `${type}:` });
+    for (const entry of listed.keys) {
+      const raw = await env.DEVICES.get(entry.name);
+      if (!raw) continue;
+      try {
+        const parsed = JSON.parse(raw);
+        const item = normalizeDataItem({ ...parsed, type, id: parsed.id || parseDataKey(entry.name)?.id }, type);
+        if (item) {
+          const { payload, ...meta } = item;
+          items.push({
+            ...meta,
+            hasPayload: payload != null
+          });
+        }
+      } catch (_) {}
+    }
+  }
+
+  items.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  return json({ ok: true, items, total: items.length });
+}
+
+async function handleUpsertData(request, env) {
+  const auth = assertAuth(request, env);
+  if (!auth.ok) return unauthorized();
+
+  let body;
+  try {
+    body = await request.json();
+  } catch (_) {
+    return badRequest('invalid_json');
+  }
+
+  const list = Array.isArray(body?.items) ? body.items : (body ? [body] : []);
+  if (!list.length) return badRequest('items_required');
+  if (list.length > 40) return badRequest('too_many_items');
+
+  const saved = [];
+  for (const raw of list) {
+    const existingRaw = raw?.id && raw?.type
+      ? await env.DEVICES.get(dataKey(raw.type, String(raw.id).trim()))
+      : null;
+    let keepLastRun = 0;
+    if (existingRaw) {
+      try { keepLastRun = Number(JSON.parse(existingRaw).lastRunAt) || 0; } catch (_) {}
+    }
+    const item = normalizeDataItem({ ...raw, lastRunAt: raw.lastRunAt ?? keepLastRun }, raw?.type);
+    if (!item) continue;
+    await env.DEVICES.put(dataKey(item.type, item.id), JSON.stringify(item));
+    const { payload, ...meta } = item;
+    saved.push({ ...meta, hasPayload: payload != null });
+  }
+
+  if (!saved.length) return badRequest('no_valid_items');
+  return json({ ok: true, saved, total: saved.length });
+}
+
+async function handleDeleteData(request, env) {
+  const auth = assertAuth(request, env);
+  if (!auth.ok) return unauthorized();
+
+  let body;
+  try {
+    body = await request.json();
+  } catch (_) {
+    return badRequest('invalid_json');
+  }
+
+  const ids = Array.isArray(body?.ids) ? body.ids.map((id) => String(id || '').trim()).filter(Boolean) : [];
+  if (!ids.length) return badRequest('ids_required');
+  if (ids.length > 80) return badRequest('too_many_ids');
+
+  let deleted = 0;
+  for (const id of ids) {
+    const parsed = parseDataKey(id);
+    if (parsed) {
+      await env.DEVICES.delete(dataKey(parsed.type, parsed.id));
+      deleted += 1;
+      continue;
+    }
+    await env.DEVICES.delete(dataKey('task', id));
+    await env.DEVICES.delete(dataKey('context', id));
+    deleted += 1;
+  }
+
+  return json({ ok: true, deleted });
+}
+
+async function handleVapidPublic(env) {
+  const pub = (env.VAPID_PUBLIC_KEY || '').trim();
+  if (!pub) return json({ ok: false, error: 'vapid_not_configured' }, 503);
+  return json({ ok: true, publicKey: pub });
+}
+
+async function handleRegister(request, env) {
+  const auth = assertAuth(request, env);
+  if (!auth.ok) return unauthorized();
+
+  let body;
+  try {
+    body = await request.json();
+  } catch (_) {
+    return badRequest('invalid_json');
+  }
+
+  const deviceId = String(body.deviceId || '').trim();
+  const deviceName = String(body.deviceName || '').trim().slice(0, 64);
+  const subscription = body.subscription;
+  if (!deviceId) return badRequest('deviceId_required');
+  if (!subscription || !subscription.endpoint || !subscription.keys) {
+    return badRequest('subscription_required');
+  }
+
+  const record = {
+    deviceId,
+    deviceName: deviceName || 'unnamed',
+    subscription,
+    pushEndpoint: subscription.endpoint,
+    pushSubId: await shortHash(subscription.endpoint),
+    boundAt: Date.now(),
+    updatedAt: Date.now()
+  };
+
+  await env.DEVICES.put(deviceKey(deviceId), JSON.stringify(record));
+  return json({
+    ok: true,
+    deviceId,
+    pushSubId: record.pushSubId,
+    boundAt: record.boundAt
+  });
+}
+
+async function sendPushToTargets(env, { title, body, tag, deviceId, data }) {
+  const message = String(body || '').slice(0, 500);
+  const pushTitle = String(title || '主动消息').slice(0, 120);
+  const pushTag = String(tag || `cloud-${Date.now()}`).slice(0, 64);
+  const targetId = deviceId ? String(deviceId).trim() : '';
+
+  let targets = [];
+  if (targetId) {
+    const raw = await env.DEVICES.get(deviceKey(targetId));
+    if (!raw) return { ok: false, error: 'device_not_found', status: 404 };
+    targets = [JSON.parse(raw)];
+  } else {
+    const keys = await listDeviceKeys(env);
+    for (const key of keys) {
+      const raw = await env.DEVICES.get(key);
+      if (raw) targets.push(JSON.parse(raw));
+    }
+  }
+
+  if (!targets.length) return { ok: false, error: 'no_devices', status: 404 };
+
+  try {
+    configureVapid(env);
+  } catch (error) {
+    return { ok: false, error: error.message || 'vapid_error', status: 503 };
+  }
+
+  const extra = data && typeof data === 'object' ? data : {};
+  const payload = JSON.stringify({
+    title: pushTitle,
+    body: message,
+    tag: pushTag,
+    kind: extra.kind || 'push',
+    type: 'cloud-notify',
+    at: Date.now(),
+    chatId: extra.chatId || '',
+    data: extra
+  });
+
+  const results = [];
+  for (const device of targets) {
+    try {
+      await webpush.sendNotification(device.subscription, payload, {
+        TTL: 60 * 60 * 12,
+        urgency: 'high'
+      });
+      results.push({ deviceId: device.deviceId, ok: true });
+    } catch (error) {
+      const statusCode = error.statusCode || error.status || 0;
+      if (statusCode === 404 || statusCode === 410) {
+        await env.DEVICES.delete(deviceKey(device.deviceId));
+      }
+      results.push({
+        deviceId: device.deviceId,
+        ok: false,
+        error: error.message || String(error),
+        statusCode
+      });
+    }
+  }
+
+  const sent = results.filter((r) => r.ok).length;
+  return { ok: sent > 0, sent, total: results.length, results, status: 200 };
+}
+
+async function handlePush(request, env) {
+  const auth = assertAuth(request, env);
+  if (!auth.ok) return unauthorized();
+
+  let body;
+  try {
+    body = await request.json();
+  } catch (_) {
+    return badRequest('invalid_json');
+  }
+
+  const mergedData = {
+    ...(body.data && typeof body.data === 'object' ? body.data : {}),
+    chatId: body.chatId || body.data?.chatId || ''
+  };
+  const result = await sendPushToTargets(env, {
+    title: body.title,
+    body: body.body || body.message,
+    tag: body.tag,
+    deviceId: body.deviceId,
+    data: mergedData
+  });
+  if (result.status && result.status !== 200) {
+    return json({ ok: false, error: result.error }, result.status);
+  }
+  return json({ ok: result.ok, sent: result.sent, total: result.total, results: result.results });
+}
+
+async function handleDeleteDevice(request, env, deviceId) {
+  const auth = assertAuth(request, env);
+  if (!auth.ok) return unauthorized();
+  const id = decodeURIComponent(deviceId || '').trim();
+  if (!id) return badRequest('deviceId_required');
+  await env.DEVICES.delete(deviceKey(id));
+  return json({ ok: true, deviceId: id });
+}
+
+/**
+ * OpenAI 兼容中转：本机 Authorization 用 CLOUD_NOTIFY_TOKEN；
+ * 上游 Key 优先 secret PROXY_API_KEY，否则 X-Target-Key。
+ */
+async function handleProxyChatCompletions(request, env) {
+  const auth = assertAuth(request, env);
+  if (!auth.ok) return unauthorized();
+  if (request.method !== 'POST') return json({ ok: false, error: 'method_not_allowed' }, 405);
+
+  const upstream = resolveUpstream(request, env);
+  if (!upstream.base) {
+    return json({
+      ok: false,
+      error: 'missing_upstream',
+      hint: '设置 secret PROXY_UPSTREAM_URL，或请求头 X-Target-Base'
+    }, 503);
+  }
+  if (!upstream.key) {
+    return json({
+      ok: false,
+      error: 'missing_upstream_key',
+      hint: '设置 secret PROXY_API_KEY，或请求头 X-Target-Key'
+    }, 503);
+  }
+
+  let bodyText;
+  try {
+    bodyText = await request.text();
+  } catch (_) {
+    return badRequest('invalid_body');
+  }
+  if (!bodyText || bodyText.length > 2_000_000) return badRequest('body_too_large');
+
+  let parsed;
+  try {
+    parsed = JSON.parse(bodyText);
+  } catch (_) {
+    return badRequest('invalid_json');
+  }
+
+  if (env.PROXY_MODEL && (!parsed.model || parsed.model === 'auto')) {
+    parsed.model = String(env.PROXY_MODEL).trim();
+    bodyText = JSON.stringify(parsed);
+  }
+
+  const targetUrl = `${upstream.base}/v1/chat/completions`;
+  let upstreamRes;
+  try {
+    upstreamRes = await fetch(targetUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${upstream.key}`
+      },
+      body: bodyText
+    });
+  } catch (error) {
+    return json({ ok: false, error: 'upstream_network', message: error.message || String(error) }, 502);
+  }
+
+  const headers = new Headers(corsHeaders);
+  const ct = upstreamRes.headers.get('Content-Type') || 'application/json; charset=utf-8';
+  headers.set('Content-Type', ct);
+  headers.set('X-Cloud-Notify-Upstream-Base', upstream.source.base);
+  headers.set('X-Cloud-Notify-Upstream-Key', upstream.source.key);
+
+  return new Response(upstreamRes.body, {
+    status: upstreamRes.status,
+    headers
+  });
+}
+
+async function loadTasks(env) {
+  const listed = await env.DEVICES.list({ prefix: 'task:' });
+  const tasks = [];
+  for (const entry of listed.keys) {
+    const raw = await env.DEVICES.get(entry.name);
+    if (!raw) continue;
+    try {
+      const parsed = JSON.parse(raw);
+      const item = normalizeDataItem({ ...parsed, type: 'task' }, 'task');
+      if (item) tasks.push(item);
+    } catch (_) {}
+  }
+  return tasks;
+}
+
+async function loadContextForChat(env, chatId) {
+  if (!chatId) return null;
+  const listed = await env.DEVICES.list({ prefix: 'context:' });
+  for (const entry of listed.keys) {
+    const raw = await env.DEVICES.get(entry.name);
+    if (!raw) continue;
+    try {
+      const parsed = JSON.parse(raw);
+      if (String(parsed.chatId || '') === String(chatId)) return parsed;
+    } catch (_) {}
+  }
+  return null;
+}
+
+function shouldRunTask(task, now = Date.now()) {
+  if (!task || task.enabled === false) return false;
+  const mode = String(task.mode || '');
+  if (mode !== 'wake' && mode !== 'cloud-generate') return false;
+  const minGapMs = 50 * 60 * 1000; // 与小时级 cron 对齐，避免重复刷
+  if (task.lastRunAt && now - Number(task.lastRunAt) < minGapMs) return false;
+  return true;
+}
+
+async function generateProactiveText(env, task, contextItem) {
+  const base = stripTrailingSlash(env.PROXY_UPSTREAM_URL || '');
+  const key = String(env.PROXY_API_KEY || '').trim();
+  const model = String(env.PROXY_MODEL || 'gpt-4o-mini').trim();
+  if (!base || !key) {
+    return {
+      ok: false,
+      text: `${task.chatName || '角色'} 想找你聊聊（云端未配置 PROXY_UPSTREAM_URL / PROXY_API_KEY，仅叫醒）`
+    };
+  }
+
+  const ctxNote = contextItem?.summary
+    || (contextItem?.payload ? JSON.stringify(contextItem.payload).slice(0, 800) : '无额外上下文');
+  const prompt = [
+    `你是「${task.chatName || '角色'}」。请写一条简短主动消息（40～120字），像真人发来的推送正文。`,
+    `上下文摘要：${ctxNote}`,
+    '不要输出 JSON，不要解释，只输出正文。'
+  ].join('\n');
+
+  try {
+    const res = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${key}`
+      },
+      body: JSON.stringify({
+        model,
+        temperature: 0.85,
+        max_tokens: 200,
+        messages: [
+          { role: 'system', content: '你写短推送正文，口语自然。' },
+          { role: 'user', content: prompt }
+        ]
+      })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return { ok: false, text: `${task.chatName || '角色'} 发来一条消息（云端生成失败）` };
+    }
+    const text = data?.choices?.[0]?.message?.content;
+    if (typeof text === 'string' && text.trim()) return { ok: true, text: text.trim().slice(0, 500) };
+    return { ok: false, text: `${task.chatName || '角色'} 想你了` };
+  } catch (_) {
+    return { ok: false, text: `${task.chatName || '角色'} 想找你（网络异常）` };
+  }
+}
+
+async function runScheduledProactive(env) {
+  const tasks = await loadTasks(env);
+  const now = Date.now();
+  const ran = [];
+
+  for (const task of tasks) {
+    if (!shouldRunTask(task, now)) continue;
+
+    let title = `${task.chatName || '主动消息'}`;
+    let body = '点开 App 查看';
+    let kind = 'wake';
+
+    if (task.mode === 'cloud-generate') {
+      const ctx = await loadContextForChat(env, task.chatId);
+      const gen = await generateProactiveText(env, task, ctx);
+      body = gen.text;
+      kind = 'cloud-generate';
+      title = task.chatName ? `${task.chatName}` : '主动消息';
+    } else {
+      body = `${task.chatName || '有人'}想找你聊聊，点开写入消息。`;
+    }
+
+    const push = await sendPushToTargets(env, {
+      title,
+      body,
+      tag: `proactive-${task.id}-${now}`,
+      deviceId: task.deviceId || '',
+      data: { chatId: task.chatId || '', mode: task.mode, kind }
+    });
+
+    task.lastRunAt = now;
+    task.updatedAt = now;
+    await env.DEVICES.put(dataKey('task', task.id), JSON.stringify(task));
+    ran.push({
+      taskId: task.id,
+      mode: task.mode,
+      pushOk: !!push.ok,
+      sent: push.sent || 0
+    });
+  }
+
+  return { ok: true, ran, count: ran.length, at: now };
+}
+
+export default {
+  async fetch(request, env) {
+    if (request.method === 'OPTIONS') {
+      return new Response(null, { status: 204, headers: corsHeaders });
+    }
+
+    const url = new URL(request.url);
+    const path = url.pathname.replace(/\/+$/, '') || '/';
+
+    try {
+      if (request.method === 'GET' && (path === '/' || path === '/health')) {
+        return handleHealth(request, env);
+      }
+      if (request.method === 'GET' && path === '/vapid-public-key') {
+        return handleVapidPublic(env);
+      }
+      if (request.method === 'POST' && path === '/register') {
+        return handleRegister(request, env);
+      }
+      if (request.method === 'POST' && path === '/push') {
+        return handlePush(request, env);
+      }
+      if (request.method === 'GET' && path === '/data') {
+        return handleListData(request, env);
+      }
+      if (request.method === 'POST' && path === '/data') {
+        return handleUpsertData(request, env);
+      }
+      if (request.method === 'POST' && path === '/data/delete') {
+        return handleDeleteData(request, env);
+      }
+      if (path === '/proxy/v1/chat/completions') {
+        return handleProxyChatCompletions(request, env);
+      }
+      const del = path.match(/^\/device\/([^/]+)$/);
+      if (request.method === 'DELETE' && del) {
+        return handleDeleteDevice(request, env, del[1]);
+      }
+      return json({ ok: false, error: 'not_found', path }, 404);
+    } catch (error) {
+      return json({ ok: false, error: error.message || String(error) }, 500);
+    }
+  },
+
+  async scheduled(_event, env, ctx) {
+    ctx.waitUntil(runScheduledProactive(env));
+  }
+};

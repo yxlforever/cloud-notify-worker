@@ -1,0 +1,26 @@
+name = "cloud-notify-worker"
+main = "src/index.js"
+compatibility_date = "2024-11-01"
+compatibility_flags = ["nodejs_compat"]
+
+# 创建 KV 后把 id 填进来（也可跑 npm run setup）：
+#   npx wrangler kv namespace create CLOUD_NOTIFY_DEVICES
+#   npx wrangler kv namespace create CLOUD_NOTIFY_DEVICES --preview
+[[kv_namespaces]]
+binding = "DEVICES"
+id = "REPLACE_WITH_KV_NAMESPACE_ID"
+preview_id = "REPLACE_WITH_KV_PREVIEW_ID"
+
+# 每小时扫一次主动任务（wake / cloud-generate）
+[triggers]
+crons = ["0 * * * *"]
+
+# 密钥用 wrangler secret put（不要写进本文件）：
+#   CLOUD_NOTIFY_TOKEN   — 本机 App「访问 Token」
+#   VAPID_PUBLIC_KEY     — web-push 公钥
+#   VAPID_PRIVATE_KEY    — web-push 私钥
+#   VAPID_SUBJECT        — 例如 mailto:you@example.com
+# 可选（私聊云端中转 / 主动云端生成）：
+#   PROXY_UPSTREAM_URL   — 如 https://api.openai.com 或你的反代根地址
+#   PROXY_API_KEY        — 上游模型 Key（优先于本机透传）
+#   PROXY_MODEL          — 可选默认模型名
