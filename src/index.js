@@ -593,6 +593,48 @@ function shouldRunTask(task, now = Date.now()) {
   return true;
 }
 
+function formatNowForPrompt(timeZone = 'Asia/Shanghai', now = new Date()) {
+  const tz = String(timeZone || 'Asia/Shanghai').trim() || 'Asia/Shanghai';
+  let formatted = '';
+  try {
+    formatted = new Intl.DateTimeFormat('zh-CN', {
+      timeZone: tz,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      weekday: 'long',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false
+    }).format(now);
+  } catch (_) {
+    formatted = now.toISOString();
+  }
+  const hour = Number(
+    new Intl.DateTimeFormat('en-US', { timeZone: tz, hour: 'numeric', hour12: false }).format(now)
+  );
+  let period = '夜里';
+  if (hour >= 5 && hour < 9) period = '清晨';
+  else if (hour >= 9 && hour < 12) period = '上午';
+  else if (hour >= 12 && hour < 14) period = '中午';
+  else if (hour >= 14 && hour < 18) period = '下午';
+  else if (hour >= 18 && hour < 22) period = '晚上';
+  return {
+    tz,
+    iso: now.toISOString(),
+    local: formatted,
+    hour,
+    period,
+    block: [
+      '# 【当前时间 · 云端生成时注入】',
+      `- 本地时间（${tz}）：${formatted}`,
+      `- 时段：${period}`,
+      `- UTC：${now.toISOString()}`,
+      '请按「现在」这一刻来写主动消息，不要沿用上下文包里可能过期的旧时钟。'
+    ].join('\n')
+  };
+}
+
 async function generateProactiveText(env, task, contextItem) {
   const base = stripTrailingSlash(env.PROXY_UPSTREAM_URL || '');
   const key = String(env.PROXY_API_KEY || '').trim();
@@ -609,13 +651,20 @@ async function generateProactiveText(env, task, contextItem) {
     : null;
   const systemPrompt = typeof payload?.systemPrompt === 'string' ? payload.systemPrompt.trim() : '';
   const historyText = typeof payload?.messages === 'string' ? payload.messages.trim() : '';
-  const nudge = '请写一条简短主动消息（40～120字），像真人发来的推送正文。不要输出 JSON，不要解释，只输出正文。';
+  const nowInfo = formatNowForPrompt(payload?.timeZone || env.CLOUD_NOTIFY_TIMEZONE || 'Asia/Shanghai');
+  const nudge = [
+    nowInfo.block,
+    '',
+    '请写一条简短主动消息（40～120字），像真人发来的推送正文。',
+    '口吻自然，可点到现在的时段/时间感，但不要生硬报时。',
+    '不要输出 JSON，不要解释，只输出正文。'
+  ].join('\n');
 
   let apiMessages;
   if (systemPrompt) {
-    // 优先：整套出站 system 提示词 + 近史，再加主动推送指令
+    // 优先：整套出站 system + 生成时实时时钟 + 近史 + 主动指令
     apiMessages = [
-      { role: 'system', content: systemPrompt.slice(0, 90000) },
+      { role: 'system', content: `${systemPrompt.slice(0, 90000)}\n\n${nowInfo.block}` },
       ...(historyText ? [{ role: 'user', content: `【近期对话】\n${historyText.slice(-24000)}` }] : []),
       { role: 'user', content: nudge }
     ];
@@ -631,7 +680,7 @@ async function generateProactiveText(env, task, contextItem) {
       : (contextItem?.summary
         || (payload ? JSON.stringify(payload).slice(0, 800) : '无额外上下文'));
     apiMessages = [
-      { role: 'system', content: '你写短推送正文，口语自然。' },
+      { role: 'system', content: `你写短推送正文，口语自然。\n\n${nowInfo.block}` },
       {
         role: 'user',
         content: [
