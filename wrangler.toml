@@ -8,8 +8,8 @@ compatibility_flags = ["nodejs_compat"]
 #   npx wrangler kv namespace create CLOUD_NOTIFY_DEVICES --preview
 [[kv_namespaces]]
 binding = "DEVICES"
-id = "REPLACE_WITH_KV_NAMESPACE_ID"
-preview_id = "REPLACE_WITH_KV_PREVIEW_ID"
+id = "8c752d2420004b6aa8b2a8ee3ecc1344"
+preview_id = "bc321f1026834a3189cc4a870c679d40"
 
 # 每小时扫一次主动任务（wake / cloud-generate）
 [triggers]
