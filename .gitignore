@@ -1,4 +1,11 @@
+<<<<<<< HEAD
 node_modules/
 .wrangler/
 .dev.vars
 *.log
+=======
+node_modules/
+.wrangler/
+.dev.vars
+*.log
+>>>>>>> 08d84e0caa11d8075d0ef733b83c2188e8d594f1
