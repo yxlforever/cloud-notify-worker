@@ -102,6 +102,10 @@ function normalizeDataItem(raw, fallbackType) {
     size: Number.isFinite(Number(raw.size)) ? Number(raw.size) : 0,
     // 与本机角色「行动冷却」对齐；主动任务按此间隔，而不是固定每小时一推
     cooldownMinutes: Math.max(1, Math.min(24 * 60, Number(raw.cooldownMinutes) || Number(raw?.payload?.cooldownMinutes) || 60)),
+    quietEnabled: !(raw.quietEnabled === false || raw?.payload?.quietEnabled === false),
+    quietStart: String(raw.quietStart || raw?.payload?.quietStart || '23:00').slice(0, 8),
+    quietEnd: String(raw.quietEnd || raw?.payload?.quietEnd || '06:00').slice(0, 8),
+    timeZone: String(raw.timeZone || raw?.payload?.timeZone || 'Asia/Shanghai').slice(0, 64),
     createdAt: Number(raw.createdAt) || now,
     updatedAt: now,
     lastRunAt: Number(raw.lastRunAt) || 0
@@ -645,6 +649,45 @@ async function loadContextForChat(env, chatId) {
   return null;
 }
 
+function hmToMinutes(hm) {
+  const m = String(hm || '').trim().match(/^(\d{1,2}):(\d{2})$/);
+  if (!m) return null;
+  const hh = Math.max(0, Math.min(23, Number(m[1])));
+  const mm = Math.max(0, Math.min(59, Number(m[2])));
+  return hh * 60 + mm;
+}
+
+function localMinutesNow(timeZone = 'Asia/Shanghai', now = new Date()) {
+  try {
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: timeZone || 'Asia/Shanghai',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false
+    }).formatToParts(now);
+    const hour = Number(parts.find((p) => p.type === 'hour')?.value);
+    const minute = Number(parts.find((p) => p.type === 'minute')?.value);
+    if (!Number.isFinite(hour) || !Number.isFinite(minute)) return null;
+    return hour * 60 + minute;
+  } catch (_) {
+    return null;
+  }
+}
+
+/** 是否处于勿扰窗（支持跨午夜，如 23:00–06:00） */
+function isInQuietHours(task, now = new Date()) {
+  const enabled = !(task?.quietEnabled === false || task?.payload?.quietEnabled === false);
+  if (!enabled) return false;
+  const start = hmToMinutes(task.quietStart || task?.payload?.quietStart || '23:00');
+  const end = hmToMinutes(task.quietEnd || task?.payload?.quietEnd || '06:00');
+  if (start == null || end == null) return false;
+  const cur = localMinutesNow(task.timeZone || task?.payload?.timeZone || 'Asia/Shanghai', now);
+  if (cur == null) return false;
+  if (start === end) return true; // 全天勿扰
+  if (start < end) return cur >= start && cur < end;
+  return cur >= start || cur < end;
+}
+
 function shouldRunTask(task, now = Date.now()) {
   if (!task || task.enabled === false) return false;
   const mode = String(task.mode || '');
@@ -656,6 +699,7 @@ function shouldRunTask(task, now = Date.now()) {
   );
   const minGapMs = cooldownMin * 60 * 1000;
   if (task.lastRunAt && now - Number(task.lastRunAt) < minGapMs) return false;
+  if (isInQuietHours(task, new Date(now))) return false;
   return true;
 }
 
