@@ -99,6 +99,8 @@ function normalizeDataItem(raw, fallbackType) {
     enabled: raw.enabled !== false,
     summary: String(raw.summary || '').slice(0, 500),
     size: Number.isFinite(Number(raw.size)) ? Number(raw.size) : 0,
+    // 与本机角色「行动冷却」对齐；主动任务按此间隔，而不是固定每小时一推
+    cooldownMinutes: Math.max(1, Math.min(24 * 60, Number(raw.cooldownMinutes) || Number(raw?.payload?.cooldownMinutes) || 60)),
     createdAt: Number(raw.createdAt) || now,
     updatedAt: now,
     lastRunAt: Number(raw.lastRunAt) || 0
@@ -567,7 +569,12 @@ function shouldRunTask(task, now = Date.now()) {
   if (!task || task.enabled === false) return false;
   const mode = String(task.mode || '');
   if (mode !== 'wake' && mode !== 'cloud-generate') return false;
-  const minGapMs = 50 * 60 * 1000; // 与小时级 cron 对齐，避免重复刷
+  // 间隔跟本机角色行动冷却走；cron 只是巡检，不会固定每小时硬推
+  const cooldownMin = Math.max(
+    1,
+    Number(task.cooldownMinutes) || Number(task?.payload?.cooldownMinutes) || 60
+  );
+  const minGapMs = cooldownMin * 60 * 1000;
   if (task.lastRunAt && now - Number(task.lastRunAt) < minGapMs) return false;
   return true;
 }
