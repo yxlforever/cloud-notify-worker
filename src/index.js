@@ -389,7 +389,15 @@ async function sendPushToTargets(env, { title, body, tag, deviceId, data }) {
   }
 
   const sent = results.filter((r) => r.ok).length;
-  return { ok: sent > 0, sent, total: results.length, results, status: 200 };
+  const firstError = results.find((r) => !r.ok);
+  return {
+    ok: sent > 0,
+    sent,
+    total: results.length,
+    results,
+    error: sent > 0 ? undefined : (firstError?.error || 'push_failed'),
+    status: 200
+  };
 }
 
 async function handlePush(request, env) {
