@@ -108,8 +108,22 @@ function normalizeDataItem(raw, fallbackType) {
   if (raw.payload != null) {
     try {
       const encoded = JSON.stringify(raw.payload);
-      if (encoded.length <= 8000) item.payload = raw.payload;
-      else item.summary = item.summary || encoded.slice(0, 500);
+      // 出站提示词包可能较大；KV 远大于此，这里放宽到 ~120KB
+      if (encoded.length <= 120000) item.payload = raw.payload;
+      else {
+        item.summary = item.summary || encoded.slice(0, 500);
+        item.payload = {
+          note: 'outbound-prompt-pack-overflow',
+          truncated: true,
+          fullChars: encoded.length,
+          systemPrompt: typeof raw.payload.systemPrompt === 'string'
+            ? raw.payload.systemPrompt.slice(0, 60000)
+            : '',
+          messages: typeof raw.payload.messages === 'string'
+            ? raw.payload.messages.slice(-20000)
+            : ''
+        };
+      }
       item.size = item.size || encoded.length;
     } catch (_) {}
   }
@@ -593,21 +607,41 @@ async function generateProactiveText(env, task, contextItem) {
   const payload = contextItem?.payload && typeof contextItem.payload === 'object'
     ? contextItem.payload
     : null;
-  const ctxParts = [];
-  if (payload?.persona) ctxParts.push(`人设：${String(payload.persona).slice(0, 500)}`);
-  if (payload?.memory) ctxParts.push(`记忆：${String(payload.memory).slice(0, 700)}`);
-  if (payload?.recent) ctxParts.push(`近聊：${String(payload.recent).slice(0, 500)}`);
-  if (payload?.todos) ctxParts.push(`待办：${String(payload.todos).slice(0, 300)}`);
-  if (payload?.myPersona) ctxParts.push(`对方：${String(payload.myPersona).slice(0, 160)}`);
-  const ctxNote = ctxParts.length
-    ? ctxParts.join('\n')
-    : (contextItem?.summary
-      || (payload ? JSON.stringify(payload).slice(0, 800) : '无额外上下文'));
-  const prompt = [
-    `你是「${task.chatName || payload?.chatName || '角色'}」。请写一条简短主动消息（40～120字），像真人发来的推送正文。`,
-    `上下文：\n${ctxNote}`,
-    '不要输出 JSON，不要解释，只输出正文。'
-  ].join('\n');
+  const systemPrompt = typeof payload?.systemPrompt === 'string' ? payload.systemPrompt.trim() : '';
+  const historyText = typeof payload?.messages === 'string' ? payload.messages.trim() : '';
+  const nudge = '请写一条简短主动消息（40～120字），像真人发来的推送正文。不要输出 JSON，不要解释，只输出正文。';
+
+  let apiMessages;
+  if (systemPrompt) {
+    // 优先：整套出站 system 提示词 + 近史，再加主动推送指令
+    apiMessages = [
+      { role: 'system', content: systemPrompt.slice(0, 90000) },
+      ...(historyText ? [{ role: 'user', content: `【近期对话】\n${historyText.slice(-24000)}` }] : []),
+      { role: 'user', content: nudge }
+    ];
+  } else {
+    const ctxParts = [];
+    if (payload?.persona) ctxParts.push(`人设：${String(payload.persona).slice(0, 500)}`);
+    if (payload?.memory) ctxParts.push(`记忆：${String(payload.memory).slice(0, 700)}`);
+    if (payload?.recent) ctxParts.push(`近聊：${String(payload.recent).slice(0, 500)}`);
+    if (payload?.todos) ctxParts.push(`待办：${String(payload.todos).slice(0, 300)}`);
+    if (payload?.myPersona) ctxParts.push(`对方：${String(payload.myPersona).slice(0, 160)}`);
+    const ctxNote = ctxParts.length
+      ? ctxParts.join('\n')
+      : (contextItem?.summary
+        || (payload ? JSON.stringify(payload).slice(0, 800) : '无额外上下文'));
+    apiMessages = [
+      { role: 'system', content: '你写短推送正文，口语自然。' },
+      {
+        role: 'user',
+        content: [
+          `你是「${task.chatName || payload?.chatName || '角色'}」。`,
+          `上下文：\n${ctxNote}`,
+          nudge
+        ].join('\n')
+      }
+    ];
+  }
 
   try {
     const res = await fetch(`${base}/v1/chat/completions`, {
@@ -620,10 +654,7 @@ async function generateProactiveText(env, task, contextItem) {
         model,
         temperature: 0.85,
         max_tokens: 200,
-        messages: [
-          { role: 'system', content: '你写短推送正文，口语自然。' },
-          { role: 'user', content: prompt }
-        ]
+        messages: apiMessages
       })
     });
     const data = await res.json().catch(() => ({}));
