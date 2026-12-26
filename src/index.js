@@ -583,11 +583,22 @@ async function generateProactiveText(env, task, contextItem) {
     };
   }
 
-  const ctxNote = contextItem?.summary
-    || (contextItem?.payload ? JSON.stringify(contextItem.payload).slice(0, 800) : '无额外上下文');
+  const payload = contextItem?.payload && typeof contextItem.payload === 'object'
+    ? contextItem.payload
+    : null;
+  const ctxParts = [];
+  if (payload?.persona) ctxParts.push(`人设：${String(payload.persona).slice(0, 500)}`);
+  if (payload?.memory) ctxParts.push(`记忆：${String(payload.memory).slice(0, 700)}`);
+  if (payload?.recent) ctxParts.push(`近聊：${String(payload.recent).slice(0, 500)}`);
+  if (payload?.todos) ctxParts.push(`待办：${String(payload.todos).slice(0, 300)}`);
+  if (payload?.myPersona) ctxParts.push(`对方：${String(payload.myPersona).slice(0, 160)}`);
+  const ctxNote = ctxParts.length
+    ? ctxParts.join('\n')
+    : (contextItem?.summary
+      || (payload ? JSON.stringify(payload).slice(0, 800) : '无额外上下文'));
   const prompt = [
-    `你是「${task.chatName || '角色'}」。请写一条简短主动消息（40～120字），像真人发来的推送正文。`,
-    `上下文摘要：${ctxNote}`,
+    `你是「${task.chatName || payload?.chatName || '角色'}」。请写一条简短主动消息（40～120字），像真人发来的推送正文。`,
+    `上下文：\n${ctxNote}`,
     '不要输出 JSON，不要解释，只输出正文。'
   ].join('\n');
 
